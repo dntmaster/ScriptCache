@@ -13,7 +13,7 @@ This is mostly useful if your game is on a **hard disk (HDD)** and you have a la
 ## Installation instructions
 
 1. Install SKSE64 for Skyrim 1.6.1170.
-2. Install the mod with your mod manager (Vortex, MO2), or copy `SKSE\Plugins\ScriptCache.dll` into `Data\SKSE\Plugins`.
+2. Download `ScriptCache-1.0.0.zip` from the [Releases](https://github.com/dntmaster/ScriptCache/releases) page. Install it with your mod manager (Vortex, MO2), or copy `SKSE\Plugins\ScriptCache.dll` into `Data\SKSE\Plugins`. The `.pdb` file next to it is optional: it only gives readable crash logs.
 3. Start the game once. The first start fills the cache, so it is not faster yet. The next starts use the cache.
 4. Check the log to confirm it works:
    `Documents\My Games\Skyrim Special Edition\SKSE\ScriptCache.log`
@@ -68,6 +68,10 @@ How it works, for whoever has to update it for a new game version:
 - The plugin replaces 7 slots of that table: 1 GetSize, 2 GetPosition, 3 Seek, 4 Read, 6 Open, 7 Close, 11 AtEnd. The addresses the game's own functions are expected at are in `SKSEPlugin_Load`.
 - `Store::relPath` is a `BSFixedString`. It is set through the game's constructor (`+0xCEC5D0`, id 69161), assign (`+0xCEC820`, id 69166) and destructor (`+0xCEC740`, id 69164).
 - To port to another version, look up the same ids in that version's Address Library, check that the slots still hold the same functions, and update the constants.
+
+## License
+
+MIT, see [LICENSE](LICENSE). You may use, modify and redistribute it, including in modpacks, as long as the license notice is kept.
 
 ## Shout outs
 
