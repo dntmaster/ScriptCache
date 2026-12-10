@@ -1,4 +1,4 @@
-// ScriptCache: keeps the loose Papyrus scripts the game loads in one file (AE 1.6.1170).
+// ScriptCache: keeps the loose Papyrus scripts the game loads in one file (AE 1.6.317+ and 1.7.x, through the Address Library).
 //
 // At every start the game opens ~2,900 loose Data\Scripts\*.pex one by one. On a hard disk whose
 // file cache is cold that is ~33 ms each: 94.5 s of the start of 2026-11-30 (SkyLine.log).
@@ -18,8 +18,10 @@
 // the file was overwritten in place through its other name. So a background thread asks every cached
 // file itself for its size and time (low I/O priority); one that differs is logged and dropped, the
 // right version is read at the next start. To be right at once, delete ScriptCache.bin.
-// ponytail: no CommonLib, no address library - raw offsets, 1.6.1170 only, and nothing is installed
-// unless the table holds exactly the functions this was written against.
+// ponytail: no CommonLib. The addresses come from the Address Library file of the running game
+// (LoadIds reads it); nothing is installed unless the table holds exactly the functions those ids
+// name. The struct layout and the four mirrored functions were read from the 1.6.1170 code only; the
+// seven functions have the same sizes in every AE Address Library from 1.6.317 to 1.7.104.
 #include <windows.h>
 #include <shlobj.h>
 #include <atomic>
@@ -27,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <future>
 #include <io.h>
 #include <mutex>
@@ -341,6 +344,87 @@ namespace
         a_store->position += taken;
         return taken == a_count ? 0 : 1;
     }
+
+    // Address Library ids (stable across AE versions), in the order SKSEPlugin_Load uses them.
+    constexpr std::uint64_t kIds[] = {
+        216811,                     // 0  SkyrimScript::Store vtable
+        69161, 69164, 69166,        // 1  BSFixedString ctor from const char* (69162 is the copy ctor), 2 dtor, 3 assign
+        53808, 53809, 53810, 53811, // 4  GetSize, 5 GetPosition, 6 Seek, 7 Read  (table slots 1-4)
+        53805, 53806, 53807,        // 8  Open, 9 Close, 10 AtEnd                 (table slots 6, 7, 11)
+    };
+
+    // Address Library for SKSE Plugins: the offsets of a_ids in the game, all or nothing (false if one is missing).
+    // Format 2 (1.6.x): compressed id/offset pairs. Format 5 (1.7.x): a dense uint32 array indexed by id.
+    bool LoadIds(const std::wstring& a_path, const std::uint64_t* a_ids, std::uint64_t* a_offsets, std::size_t a_count)
+    {
+        std::string data;
+        if(FILE* file = _wfopen(a_path.c_str(), L"rb"))
+        {
+            data.resize(static_cast<std::size_t>(_filelengthi64(_fileno(file))));
+            data.resize(std::fread(data.data(), 1, data.size(), file));
+            std::fclose(file);
+        }
+        std::size_t at = 0;
+        bool ok = true;
+        const auto get = [&](std::size_t a_size) -> std::uint64_t {
+            std::uint64_t value = 0;
+            if(at + a_size > data.size()) { ok = false; at = data.size(); return 0; }
+            std::memcpy(&value, data.data() + at, a_size);
+            at += a_size;
+            return value;
+        };
+        for(std::size_t i = 0; i < a_count; ++i) { a_offsets[i] = 0; }
+        const std::uint64_t format = get(4);
+        if(format == 5)
+        {
+            at = 92;                                                                    // format, version[4], name[64], pointer size, data format
+            const std::uint64_t count = get(4);
+            for(std::size_t i = 0; i < a_count && ok; ++i)
+            {
+                if(a_ids[i] < count) { at = 96 + static_cast<std::size_t>(a_ids[i]) * 4; a_offsets[i] = get(4); }
+            }
+        }
+        else if(format == 2)
+        {
+            at = 20;                                                                    // format, version[4]
+            at += static_cast<std::uint32_t>(get(4));                                   // name
+            const std::uint64_t pointerSize = get(4), count = get(4);
+            if(pointerSize == 0) { return false; }
+            std::uint64_t id = 0, offset = 0;
+            for(std::uint64_t n = 0; n < count && ok; ++n)
+            {
+                const auto type = static_cast<std::uint8_t>(get(1));
+                switch(type & 0xF)
+                {
+                    case 0: id = get(8); break;
+                    case 1: id += 1; break;
+                    case 2: id += get(1); break;
+                    case 3: id -= get(1); break;
+                    case 4: id += get(2); break;
+                    case 5: id -= get(2); break;
+                    case 6: id = get(2); break;
+                    case 7: id = get(4); break;
+                    default: ok = false;
+                }
+                const std::uint64_t prev = (type & 0x80) ? offset / pointerSize : offset;
+                switch((type >> 4) & 7)
+                {
+                    case 0: offset = get(8); break;
+                    case 1: offset = prev + 1; break;
+                    case 2: offset = prev + get(1); break;
+                    case 3: offset = prev - get(1); break;
+                    case 4: offset = prev + get(2); break;
+                    case 5: offset = prev - get(2); break;
+                    case 6: offset = get(2); break;
+                    case 7: offset = get(4); break;
+                }
+                if(type & 0x80) { offset *= pointerSize; }
+                for(std::size_t i = 0; i < a_count; ++i) { if(a_ids[i] == id) { a_offsets[i] = offset; } }
+            }
+        }
+        for(std::size_t i = 0; i < a_count; ++i) { ok = ok && a_offsets[i] != 0; }
+        return ok;
+    }
 }
 
 #ifdef SELFTEST
@@ -394,8 +478,58 @@ static std::string Whole(Store& s, const char* name)
     return text;
 }
 
-int main()
+static std::string Bytes(std::initializer_list<std::pair<std::uint64_t, int>> a_fields)
 {
+    std::string out;
+    for(const auto& [value, size] : a_fields) { out.append(reinterpret_cast<const char*>(&value), size); }
+    return out;
+}
+
+static bool LoadFrom(const fs::path& a_file, const std::string& a_bytes, std::vector<std::uint64_t> a_ids, std::vector<std::uint64_t>& a_offsets)
+{
+    std::ofstream(a_file, std::ios::binary) << a_bytes;
+    a_offsets.assign(a_ids.size(), 0);
+    return LoadIds(a_file.wstring(), a_ids.data(), a_offsets.data(), a_ids.size());
+}
+
+static void TestAddressLibrary(const fs::path& a_root)
+{
+    // Format 2: one entry of each kind of id / offset field, hand-encoded.
+    const std::string v2 = Bytes({ { 2, 4 }, { 1, 4 }, { 6, 4 }, { 1170, 4 }, { 0, 4 }, { 3, 4 } }) + "abc" + Bytes({ { 8, 4 }, { 7, 4 },
+        { 0x00, 1 }, { 10, 8 }, { 0x1000, 8 },              // id 10 -> 0x1000 (both 64-bit)
+        { 0x11, 1 },                                        // 11 -> 0x1001 (both +1)
+        { 0xA2, 1 }, { 5, 1 }, { 3, 1 },                    // 16 -> (0x1001 / 8 + 3) * 8 = 0x1018 (+u8, in pointer units)
+        { 0x64, 1 }, { 1000, 2 }, { 0x2222, 2 },            // 1016 -> 0x2222 (+u16, u16)
+        { 0x77, 1 }, { 216811, 4 }, { 0x190E0A8, 4 },       // 216811 -> 0x190E0A8 (u32, u32)
+        { 0x33, 1 }, { 1, 1 }, { 0x10, 1 },                 // 216810 -> 0x190E098 (-u8, -u8)
+        { 0x46, 1 }, { 20, 2 }, { 0x10, 2 } });             // 20 -> 0x190E0A8 (u16, +u16)
+    std::vector<std::uint64_t> got;
+    assert(LoadFrom(a_root / "v2.bin", v2, { 10, 11, 16, 1016, 216811, 216810, 20 }, got));
+    assert((got == std::vector<std::uint64_t>{ 0x1000, 0x1001, 0x1018, 0x2222, 0x190E0A8, 0x190E098, 0x190E0A8 }));
+    assert(!LoadFrom(a_root / "v2.bin", v2, { 10, 12 }, got) && got[0] == 0x1000 && got[1] == 0);      // an id not listed
+    assert(!LoadFrom(a_root / "v2.bin", v2.substr(0, v2.size() - 1), { 20 }, got));                    // cut off
+    // Format 5: dense array after a 96-byte header.
+    const std::string v5 = Bytes({ { 5, 4 }, { 1, 4 }, { 7, 4 }, { 99, 4 }, { 0, 4 } }) + std::string(64, '\0') + Bytes({ { 8, 4 }, { 0, 4 }, { 4, 4 },
+        { 0, 4 }, { 0x111, 4 }, { 0, 4 }, { 0x333, 4 } });
+    assert(LoadFrom(a_root / "v5.bin", v5, { 1, 3 }, got) && got[0] == 0x111 && got[1] == 0x333);
+    assert(!LoadFrom(a_root / "v5.bin", v5, { 2 }, got) && !LoadFrom(a_root / "v5.bin", v5, { 4 }, got));   // zero / past the end
+    assert(!LoadFrom(a_root / "v5.bin", v5.substr(0, v5.size() - 1), { 3 }, got));
+    assert(!LoadFrom(a_root / "none.bin", "", { 1 }, got) && !LoadFrom(a_root / "v9.bin", Bytes({ { 9, 4 } }), { 1 }, got));
+}
+
+int main(int argc, char** argv)
+{
+    // selftest.exe <versionlib-*.bin>...: print the offsets of the ids the plugin uses (check against another reader).
+    for(int i = 1; i < argc; ++i)
+    {
+        std::uint64_t offsets[std::size(kIds)];
+        const bool all = LoadIds(fs::path(argv[i]).wstring(), kIds, offsets, std::size(kIds));
+        std::printf("%s %s", argv[i], all ? "ok" : "MISSING");
+        for(const std::uint64_t offset : offsets) { std::printf(" %llx", offset); }
+        std::puts("");
+    }
+    if(argc > 1) { return 0; }
+
     const fs::path root = fs::temp_directory_path() / "scriptcache_selftest";
     fs::remove_all(root);
     fs::create_directories(root / "Scripts");
@@ -464,6 +598,7 @@ int main()
     Restart();
     assert(cache.empty() && Whole(s, "alpha") == "changed!");
 
+    TestAddressLibrary(root);
     fs::remove_all(root);
     std::puts("ScriptCache selftest OK");
 }
@@ -471,19 +606,18 @@ int main()
 
 namespace
 {
-    constexpr std::uintptr_t kStoreVtable = 0x190E0A8;                                  // id 216811
-    constexpr std::uintptr_t kStringCtor = 0xCEC5D0, kStringDtor = 0xCEC740, kStringAssign = 0xCEC820;   // ids 69161 (from const char*; 69162 at +CEC680 is the copy), 69164, 69166
-    struct Slot { int index; std::uintptr_t game; void* ours; void* original; };
+    struct Slot { int index; int id; void* ours; void* original; };                     // id: index into kIds
 
     std::uintptr_t base = 0;
+    std::uint64_t offsets[std::size(kIds)] = {};                                        // from the Address Library, in kIds order
 
     // Store::relPath is a BSFixedString: set the way the game's Open does (temporary, assign, release).
     void GameSetRelPath(Store* a_store, const char* a_text)
     {
         void* temp = nullptr;
-        reinterpret_cast<void (*)(void**, const char*)>(base + kStringCtor)(&temp, a_text);
-        reinterpret_cast<void (*)(const char**, void**)>(base + kStringAssign)(&a_store->relPath, &temp);
-        reinterpret_cast<void (*)(void**)>(base + kStringDtor)(&temp);
+        reinterpret_cast<void (*)(void**, const char*)>(base + offsets[1])(&temp, a_text);
+        reinterpret_cast<void (*)(const char**, void**)>(base + offsets[3])(&a_store->relPath, &temp);
+        reinterpret_cast<void (*)(void**)>(base + offsets[2])(&temp);
     }
 
     void Worker()
@@ -504,15 +638,15 @@ namespace
 
 extern "C"
 {
-    // SKSE64 2.1+ plugin declaration (PluginAPI.h). No version independence: exactly 1.6.1170.
+    // SKSE64 2.1+ plugin declaration (PluginAPI.h): version independent through the Address Library,
+    // uses no SKSE structs (versionIndependenceEx NoStructUse, versionIndependence AddressLibraryPostAE).
     struct SKSEPluginVersionData
     {
         std::uint32_t dataVersion, pluginVersion;
         char name[256], author[256], supportEmail[252];
         std::uint32_t versionIndependenceEx, versionIndependence, compatibleVersions[16], seVersionRequired;
     };
-    constexpr std::uint32_t kRuntime_1_6_1170 = (1u << 24) | (6u << 16) | (1170u << 4);
-    __declspec(dllexport) extern const SKSEPluginVersionData SKSEPlugin_Version = { 1, 1, "ScriptCache", "local", "", 0, 0, { kRuntime_1_6_1170, 0 }, 0 };
+    __declspec(dllexport) extern const SKSEPluginVersionData SKSEPlugin_Version = { 1, (1u << 24) | (1u << 16), "ScriptCache", "dntmaster", "", 1, 1, { 0 }, 0 };
 
     struct SKSEInterface { std::uint32_t skseVersion, runtimeVersion; };
 
@@ -525,21 +659,30 @@ extern "C"
         }
         CoTaskMemFree(documents);
 
+        const std::uint32_t version = a_skse->runtimeVersion;
+        const unsigned major = version >> 24, minor = (version >> 16) & 0xFF, build = (version >> 4) & 0xFFF;
+        wchar_t library[96];
+        std::swprintf(library, std::size(library), L"Data\\SKSE\\Plugins\\versionlib-%u-%u-%u-%u.bin", major, minor, build, version & 0xF);
+        if(!LoadIds(library, kIds, offsets, std::size(kIds)))
+        {
+            Log("not installed: game %u.%u.%u, %ls is missing or lacks an id this plugin needs. Install Address Library for SKSE Plugins for this game version.", major, minor, build, library);
+            return true;
+        }
         base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
         Slot slots[] = {
-            { 1, 0x9B7560, &GetSize, nullptr }, { 2, 0x9B75A0, &GetPosition, nullptr }, { 3, 0x9B75E0, &Seek, nullptr }, { 4, 0x9B7680, &Read, nullptr },
-            { 6, 0x9B71F0, &Open, nullptr },    { 7, 0x9B73D0, &Close, nullptr },       { 11, 0x9B7510, &AtEnd, nullptr },
+            { 1, 4, &GetSize, nullptr }, { 2, 5, &GetPosition, nullptr }, { 3, 6, &Seek, nullptr }, { 4, 7, &Read, nullptr },
+            { 6, 8, &Open, nullptr },    { 7, 9, &Close, nullptr },       { 11, 10, &AtEnd, nullptr },
         };
-        auto** table = reinterpret_cast<void**>(base + kStoreVtable);
-        bool known = a_skse->runtimeVersion == kRuntime_1_6_1170;
+        auto** table = reinterpret_cast<void**>(base + offsets[0]);
+        bool known = true;
         for(Slot& slot : slots)
         {
-            slot.original = known ? table[slot.index] : nullptr;
-            known = known && reinterpret_cast<std::uintptr_t>(slot.original) == base + slot.game;
+            slot.original = table[slot.index];
+            known = known && reinterpret_cast<std::uintptr_t>(slot.original) == base + offsets[slot.id];
         }
         if(!known)
         {
-            Log("not installed: this is not the SkyrimSE.exe 1.6.1170 this was written against, or another plugin already replaced the script store's functions");
+            Log("not installed: game %u.%u.%u, the script store's table does not hold the functions this was written against (another plugin may already replace them)", major, minor, build);
             return true;
         }
         orig = { reinterpret_cast<decltype(orig.getSize)>(slots[0].original), reinterpret_cast<decltype(orig.getPosition)>(slots[1].original),
@@ -558,6 +701,7 @@ extern "C"
         for(const Slot& slot : slots) { table[slot.index] = slot.ours; }
         VirtualProtect(table, 12 * sizeof(void*), protection, &protection);
         std::thread(Worker).detach();
+        Log("ScriptCache 1.1.0, game %u.%u.%u, addresses from %ls", major, minor, build, library);
         Log("installed: loose scripts are read by the game once, then served from %ls", cachePath.c_str());
         return true;
     }

@@ -1,0 +1,33 @@
+# Free for public repositories (standard GitHub-hosted runner).
+# Every push / pull request: self-test + build, the DLL and PDB are kept as a run artifact.
+# A tag v*: also a DRAFT release with the zip; publish it by hand after checking it in game.
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Self-test and build
+        shell: cmd
+        run: build.bat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScriptCache
+          path: dist/ScriptCache
+      - name: Draft release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          Copy-Item LICENSE, README.md dist/ScriptCache/
+          Compress-Archive -Path dist/ScriptCache/* -DestinationPath "ScriptCache-$version.zip"
+          gh release create $env:GITHUB_REF_NAME "ScriptCache-$version.zip" --title "ScriptCache $version" --generate-notes --draft

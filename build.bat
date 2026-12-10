@@ -1,7 +1,10 @@
 @echo off
 rem Self-check, then the plugin into dist\ScriptCache\SKSE\Plugins (DLL + PDB). No libraries beyond Windows.
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvars64.bat" >nul
+rem The newest Visual Studio with the C++ x64 tools (vswhere ships with every Visual Studio installer).
+for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSDIR=%%i
+if not defined VSDIR (echo Visual Studio with C++ tools not found & exit /b 1)
+call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
 cd /d "%~dp0"
 set OUT=dist\ScriptCache\SKSE\Plugins
 if not exist build mkdir build
